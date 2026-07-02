@@ -1,0 +1,37 @@
+Steps - https://www.youtube.com/watch?v=Y8oFew4MfqA&t=1280s
+
+Phase I 
+
+// Create IAM user on aws and configure with Access key.
+1. aws configure  
+
+# Initialize the provider and modules - take 10 minuts time
+2. terraform init
+
+// VPC is created on aws - take 10 minuts time
+3. terraform apply -target="module.vpc" 
+
+// eks cluster created on aws - take 10 minuts time
+4. terraform apply -target="module.retail_app_eks" 
+
+// create custom namespace - "demo-nginx"
+5. kubectl create ns demo-nginx 
+
+// check nodes
+6. kubectl get nodes 
+
+// apply with terraform  - take 10 minuts time
+7. terraform apply 
+   7.1 - Check the outputs - "ingress_nginx_loadbalancer"
+         Run the command which we get from - 
+         kubectl get svc -n ingress-nginx ingress-nginx-controller -o jsonpath='{.status.loadBalancer.ingress[0].hostname}'
+      // You will get URL from above command and run on browser -
+      eg . k8s-ingressn-ingressn-43a407049e-52049008f7f72d1d.elb.us-west-2.amazonaws.com
+
+Phase II -
+1. create private ECR on aws
+
+2. click on image -> View push commands ->
+  2.1 there are 4 commands do parrally open your Docker Desktop application on your machine.
+
+3. Use Kiro - put spec - "i want to generate .github/workflow for this application which does 3 simple things,detect new changes, build and push the docker image to ecr and update the values on helm chart."
