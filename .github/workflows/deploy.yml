@@ -1,0 +1,640 @@
+name: CI/CD — Build, Push, Update Helm
+
+on:
+  push:
+    branches:
+      - gitops
+  workflow_dispatch: {}
+
+# Default: all jobs get read-only contents permission.
+# Build jobs override to write so they can push the gitbot commit.
+permissions:
+  contents: read
+
+jobs:
+  # ─────────────────────────────────────────────
+  # Stage 1: Detect which services changed
+  # ─────────────────────────────────────────────
+  detect-changes:
+    name: Detect Changed Services
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      cart:     ${{ steps.detect.outputs.cart }}
+      catalog:  ${{ steps.detect.outputs.catalog }}
+      checkout: ${{ steps.detect.outputs.checkout }}
+      orders:   ${{ steps.detect.outputs.orders }}
+      ui:       ${{ steps.detect.outputs.ui }}
+
+    steps:
+      - name: Checkout (depth 2 for diff)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          fetch-depth: 2
+
+      - name: Detect changed services
+        id: detect
+        run: |
+          # On workflow_dispatch, build everything
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "Triggered manually — marking all services changed"
+            echo "cart=true"     >> "$GITHUB_OUTPUT"
+            echo "catalog=true"  >> "$GITHUB_OUTPUT"
+            echo "checkout=true" >> "$GITHUB_OUTPUT"
+            echo "orders=true"   >> "$GITHUB_OUTPUT"
+            echo "ui=true"       >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Default all flags to false
+          CART=false; CATALOG=false; CHECKOUT=false; ORDERS=false; UI=false
+
+          # Diff against parent commit; fall back to all-true on failure (shallow clone / initial commit)
+          if ! CHANGED=$(git diff HEAD~1 --name-only 2>/dev/null); then
+            echo "git diff failed — shallow clone or initial commit, marking all services changed"
+            echo "cart=true"     >> "$GITHUB_OUTPUT"
+            echo "catalog=true"  >> "$GITHUB_OUTPUT"
+            echo "checkout=true" >> "$GITHUB_OUTPUT"
+            echo "orders=true"   >> "$GITHUB_OUTPUT"
+            echo "ui=true"       >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          echo "$CHANGED" | grep -q "^src/cart/"     && CART=true
+          echo "$CHANGED" | grep -q "^src/catalog/"  && CATALOG=true
+          echo "$CHANGED" | grep -q "^src/checkout/" && CHECKOUT=true
+          echo "$CHANGED" | grep -q "^src/orders/"   && ORDERS=true
+          echo "$CHANGED" | grep -q "^src/ui/"       && UI=true
+
+          echo "cart=$CART"       >> "$GITHUB_OUTPUT"
+          echo "catalog=$CATALOG" >> "$GITHUB_OUTPUT"
+          echo "checkout=$CHECKOUT" >> "$GITHUB_OUTPUT"
+          echo "orders=$ORDERS"   >> "$GITHUB_OUTPUT"
+          echo "ui=$UI"           >> "$GITHUB_OUTPUT"
+
+          echo "Service flags → cart=$CART catalog=$CATALOG checkout=$CHECKOUT orders=$ORDERS ui=$UI"
+
+  # ─────────────────────────────────────────────
+  # Stage 2: Build jobs (one per service, parallel)
+  # Each job: build image → push to ECR → update values.yaml
+  # ─────────────────────────────────────────────
+
+  # ── cart ──────────────────────────────────────
+  build-cart:
+    name: Build & Deploy cart
+    runs-on: ubuntu-latest
+    needs: detect-changes
+    if: needs.detect-changes.outputs.cart == 'true'
+    continue-on-error: true
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout gitops branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          fetch-depth: 1
+          ref: gitops
+
+      - name: Validate required AWS secrets
+        run: |
+          for secret in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_REGION AWS_ACCOUNT_ID; do
+            if [ -z "${!secret}" ]; then
+              echo "ERROR: Required secret '$secret' is not set or is empty."
+              exit 1
+            fi
+          done
+        env:
+          AWS_ACCESS_KEY_ID:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION:            ${{ secrets.AWS_REGION }}
+          AWS_ACCOUNT_ID:        ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502  # v4.0.2
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ secrets.AWS_REGION }}
+
+      - name: Verify AWS identity (STS)
+        run: |
+          ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+          if [ -z "$ACCOUNT" ]; then
+            echo "ERROR: AWS authentication failed — STS returned empty Account."
+            exit 1
+          fi
+          echo "Authenticated as AWS account: $ACCOUNT"
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@062b18b96a7aff071d4dc91bc00c4c1a7945b076  # v2.0.1
+
+      - name: Ensure ECR repository exists (retail-store-cart)
+        run: |
+          REPO="retail-store-cart"
+          if aws ecr describe-repositories --repository-names "$REPO" --region "$AWS_REGION" 2>/dev/null; then
+            echo "ECR repository $REPO already exists"
+          else
+            echo "Creating ECR repository $REPO"
+            aws ecr create-repository \
+              --repository-name "$REPO" \
+              --region "$AWS_REGION" \
+              --image-scanning-configuration scanOnPush=true \
+              --image-tag-mutability MUTABLE || {
+                echo "ERROR: Failed to create ECR repository '$REPO'. Halting."
+                exit 1
+              }
+          fi
+        env:
+          AWS_REGION:     ${{ secrets.AWS_REGION }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - name: Build and push Docker image (cart)
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          ECR_URI="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/retail-store-cart"
+          echo "Building cart → $ECR_URI:$SHORT_SHA"
+
+          docker build \
+            --file src/cart/Dockerfile \
+            --tag "$ECR_URI:$SHORT_SHA" \
+            --tag "$ECR_URI:latest" \
+            src/cart/
+
+          docker push "$ECR_URI:$SHORT_SHA"
+          docker push "$ECR_URI:latest"
+          echo "Pushed: $ECR_URI:$SHORT_SHA and $ECR_URI:latest"
+        env:
+          AWS_REGION:     ${{ secrets.AWS_REGION }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - name: Update Helm values.yaml (cart)
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          ECR_URI="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/retail-store-cart"
+          VALUES="src/cart/chart/values.yaml"
+
+          # Update only top-level image.repository and image.tag (2-space indent)
+          sed -i "s|^  repository:.*|  repository: ${ECR_URI}|" "$VALUES"
+          sed -i "s|^  tag:.*|  tag: \"${SHORT_SHA}\"|"         "$VALUES"
+
+          echo "Updated $VALUES → image.tag=$SHORT_SHA image.repository=$ECR_URI"
+        env:
+          AWS_REGION:     ${{ secrets.AWS_REGION }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - name: Commit and push values.yaml (cart)
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          git config user.name  "GitHub Actions"
+          git config user.email "actions@github.com"
+          git add src/cart/chart/values.yaml
+          git commit -m "ci: update cart image tag to ${SHORT_SHA} [skip ci]"
+          if ! git push origin gitops; then
+            echo "Push rejected — rebasing and retrying..."
+            git pull --rebase origin gitops
+            git push origin gitops || { echo "ERROR: Retry push failed for cart values.yaml"; exit 1; }
+          fi
+          echo "Pushed gitbot commit for cart values.yaml (tag: $SHORT_SHA)"
+
+      - name: Write failure summary
+        if: failure()
+        run: |
+          echo "### Build Failed: cart" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Commit: $GITHUB_SHA"  >> "$GITHUB_STEP_SUMMARY"
+
+  # ── catalog ───────────────────────────────────
+  build-catalog:
+    name: Build & Deploy catalog
+    runs-on: ubuntu-latest
+    needs: detect-changes
+    if: needs.detect-changes.outputs.catalog == 'true'
+    continue-on-error: true
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout gitops branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          fetch-depth: 1
+          ref: gitops
+
+      - name: Validate required AWS secrets
+        run: |
+          for secret in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_REGION AWS_ACCOUNT_ID; do
+            if [ -z "${!secret}" ]; then
+              echo "ERROR: Required secret '$secret' is not set or is empty."
+              exit 1
+            fi
+          done
+        env:
+          AWS_ACCESS_KEY_ID:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION:            ${{ secrets.AWS_REGION }}
+          AWS_ACCOUNT_ID:        ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502  # v4.0.2
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ secrets.AWS_REGION }}
+
+      - name: Verify AWS identity (STS)
+        run: |
+          ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+          if [ -z "$ACCOUNT" ]; then
+            echo "ERROR: AWS authentication failed — STS returned empty Account."
+            exit 1
+          fi
+          echo "Authenticated as AWS account: $ACCOUNT"
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@062b18b96a7aff071d4dc91bc00c4c1a7945b076  # v2.0.1
+
+      - name: Ensure ECR repository exists (retail-store-catalog)
+        run: |
+          REPO="retail-store-catalog"
+          if aws ecr describe-repositories --repository-names "$REPO" --region "$AWS_REGION" 2>/dev/null; then
+            echo "ECR repository $REPO already exists"
+          else
+            aws ecr create-repository \
+              --repository-name "$REPO" \
+              --region "$AWS_REGION" \
+              --image-scanning-configuration scanOnPush=true \
+              --image-tag-mutability MUTABLE || {
+                echo "ERROR: Failed to create ECR repository '$REPO'. Halting."
+                exit 1
+              }
+          fi
+        env:
+          AWS_REGION:     ${{ secrets.AWS_REGION }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - name: Build and push Docker image (catalog)
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          ECR_URI="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/retail-store-catalog"
+          echo "Building catalog → $ECR_URI:$SHORT_SHA"
+          docker build --file src/catalog/Dockerfile --tag "$ECR_URI:$SHORT_SHA" --tag "$ECR_URI:latest" src/catalog/
+          docker push "$ECR_URI:$SHORT_SHA"
+          docker push "$ECR_URI:latest"
+          echo "Pushed: $ECR_URI:$SHORT_SHA and $ECR_URI:latest"
+        env:
+          AWS_REGION:     ${{ secrets.AWS_REGION }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - name: Update Helm values.yaml (catalog)
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          ECR_URI="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/retail-store-catalog"
+          VALUES="src/catalog/chart/values.yaml"
+          sed -i "s|^  repository:.*|  repository: ${ECR_URI}|" "$VALUES"
+          sed -i "s|^  tag:.*|  tag: \"${SHORT_SHA}\"|"         "$VALUES"
+          echo "Updated $VALUES → image.tag=$SHORT_SHA"
+        env:
+          AWS_REGION:     ${{ secrets.AWS_REGION }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - name: Commit and push values.yaml (catalog)
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          git config user.name  "GitHub Actions"
+          git config user.email "actions@github.com"
+          git add src/catalog/chart/values.yaml
+          git commit -m "ci: update catalog image tag to ${SHORT_SHA} [skip ci]"
+          if ! git push origin gitops; then
+            git pull --rebase origin gitops
+            git push origin gitops || { echo "ERROR: Retry push failed for catalog values.yaml"; exit 1; }
+          fi
+
+      - name: Write failure summary
+        if: failure()
+        run: |
+          echo "### Build Failed: catalog" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Commit: $GITHUB_SHA"     >> "$GITHUB_STEP_SUMMARY"
+
+  # ── checkout ──────────────────────────────────
+  build-checkout:
+    name: Build & Deploy checkout
+    runs-on: ubuntu-latest
+    needs: detect-changes
+    if: needs.detect-changes.outputs.checkout == 'true'
+    continue-on-error: true
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout gitops branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          fetch-depth: 1
+          ref: gitops
+
+      - name: Validate required AWS secrets
+        run: |
+          for secret in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_REGION AWS_ACCOUNT_ID; do
+            if [ -z "${!secret}" ]; then
+              echo "ERROR: Required secret '$secret' is not set or is empty."
+              exit 1
+            fi
+          done
+        env:
+          AWS_ACCESS_KEY_ID:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION:            ${{ secrets.AWS_REGION }}
+          AWS_ACCOUNT_ID:        ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502  # v4.0.2
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ secrets.AWS_REGION }}
+
+      - name: Verify AWS identity (STS)
+        run: |
+          ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+          [ -z "$ACCOUNT" ] && { echo "ERROR: STS returned empty Account."; exit 1; }
+          echo "Authenticated as AWS account: $ACCOUNT"
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@062b18b96a7aff071d4dc91bc00c4c1a7945b076  # v2.0.1
+
+      - name: Ensure ECR repository exists (retail-store-checkout)
+        run: |
+          REPO="retail-store-checkout"
+          if aws ecr describe-repositories --repository-names "$REPO" --region "$AWS_REGION" 2>/dev/null; then
+            echo "ECR repository $REPO already exists"
+          else
+            aws ecr create-repository \
+              --repository-name "$REPO" \
+              --region "$AWS_REGION" \
+              --image-scanning-configuration scanOnPush=true \
+              --image-tag-mutability MUTABLE || { echo "ERROR: Failed to create $REPO"; exit 1; }
+          fi
+        env:
+          AWS_REGION:     ${{ secrets.AWS_REGION }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - name: Build and push Docker image (checkout)
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          ECR_URI="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/retail-store-checkout"
+          echo "Building checkout → $ECR_URI:$SHORT_SHA"
+          docker build --file src/checkout/Dockerfile --tag "$ECR_URI:$SHORT_SHA" --tag "$ECR_URI:latest" src/checkout/
+          docker push "$ECR_URI:$SHORT_SHA"
+          docker push "$ECR_URI:latest"
+          echo "Pushed: $ECR_URI:$SHORT_SHA and $ECR_URI:latest"
+        env:
+          AWS_REGION:     ${{ secrets.AWS_REGION }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - name: Update Helm values.yaml (checkout)
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          ECR_URI="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/retail-store-checkout"
+          VALUES="src/checkout/chart/values.yaml"
+          sed -i "s|^  repository:.*|  repository: ${ECR_URI}|" "$VALUES"
+          sed -i "s|^  tag:.*|  tag: \"${SHORT_SHA}\"|"         "$VALUES"
+          echo "Updated $VALUES → image.tag=$SHORT_SHA"
+        env:
+          AWS_REGION:     ${{ secrets.AWS_REGION }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - name: Commit and push values.yaml (checkout)
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          git config user.name  "GitHub Actions"
+          git config user.email "actions@github.com"
+          git add src/checkout/chart/values.yaml
+          git commit -m "ci: update checkout image tag to ${SHORT_SHA} [skip ci]"
+          if ! git push origin gitops; then
+            git pull --rebase origin gitops
+            git push origin gitops || { echo "ERROR: Retry push failed for checkout values.yaml"; exit 1; }
+          fi
+
+      - name: Write failure summary
+        if: failure()
+        run: |
+          echo "### Build Failed: checkout" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Commit: $GITHUB_SHA"      >> "$GITHUB_STEP_SUMMARY"
+
+  # ── orders ────────────────────────────────────
+  build-orders:
+    name: Build & Deploy orders
+    runs-on: ubuntu-latest
+    needs: detect-changes
+    if: needs.detect-changes.outputs.orders == 'true'
+    continue-on-error: true
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout gitops branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          fetch-depth: 1
+          ref: gitops
+
+      - name: Validate required AWS secrets
+        run: |
+          for secret in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_REGION AWS_ACCOUNT_ID; do
+            if [ -z "${!secret}" ]; then
+              echo "ERROR: Required secret '$secret' is not set or is empty."
+              exit 1
+            fi
+          done
+        env:
+          AWS_ACCESS_KEY_ID:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION:            ${{ secrets.AWS_REGION }}
+          AWS_ACCOUNT_ID:        ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502  # v4.0.2
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ secrets.AWS_REGION }}
+
+      - name: Verify AWS identity (STS)
+        run: |
+          ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+          [ -z "$ACCOUNT" ] && { echo "ERROR: STS returned empty Account."; exit 1; }
+          echo "Authenticated as AWS account: $ACCOUNT"
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@062b18b96a7aff071d4dc91bc00c4c1a7945b076  # v2.0.1
+
+      - name: Ensure ECR repository exists (retail-store-orders)
+        run: |
+          REPO="retail-store-orders"
+          if aws ecr describe-repositories --repository-names "$REPO" --region "$AWS_REGION" 2>/dev/null; then
+            echo "ECR repository $REPO already exists"
+          else
+            aws ecr create-repository \
+              --repository-name "$REPO" \
+              --region "$AWS_REGION" \
+              --image-scanning-configuration scanOnPush=true \
+              --image-tag-mutability MUTABLE || { echo "ERROR: Failed to create $REPO"; exit 1; }
+          fi
+        env:
+          AWS_REGION:     ${{ secrets.AWS_REGION }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - name: Build and push Docker image (orders)
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          ECR_URI="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/retail-store-orders"
+          echo "Building orders → $ECR_URI:$SHORT_SHA"
+          docker build --file src/orders/Dockerfile --tag "$ECR_URI:$SHORT_SHA" --tag "$ECR_URI:latest" src/orders/
+          docker push "$ECR_URI:$SHORT_SHA"
+          docker push "$ECR_URI:latest"
+          echo "Pushed: $ECR_URI:$SHORT_SHA and $ECR_URI:latest"
+        env:
+          AWS_REGION:     ${{ secrets.AWS_REGION }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - name: Update Helm values.yaml (orders)
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          ECR_URI="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/retail-store-orders"
+          VALUES="src/orders/chart/values.yaml"
+          sed -i "s|^  repository:.*|  repository: ${ECR_URI}|" "$VALUES"
+          sed -i "s|^  tag:.*|  tag: \"${SHORT_SHA}\"|"         "$VALUES"
+          echo "Updated $VALUES → image.tag=$SHORT_SHA"
+        env:
+          AWS_REGION:     ${{ secrets.AWS_REGION }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - name: Commit and push values.yaml (orders)
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          git config user.name  "GitHub Actions"
+          git config user.email "actions@github.com"
+          git add src/orders/chart/values.yaml
+          git commit -m "ci: update orders image tag to ${SHORT_SHA} [skip ci]"
+          if ! git push origin gitops; then
+            git pull --rebase origin gitops
+            git push origin gitops || { echo "ERROR: Retry push failed for orders values.yaml"; exit 1; }
+          fi
+
+      - name: Write failure summary
+        if: failure()
+        run: |
+          echo "### Build Failed: orders" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Commit: $GITHUB_SHA"    >> "$GITHUB_STEP_SUMMARY"
+
+  # ── ui ────────────────────────────────────────
+  build-ui:
+    name: Build & Deploy ui
+    runs-on: ubuntu-latest
+    needs: detect-changes
+    if: needs.detect-changes.outputs.ui == 'true'
+    continue-on-error: true
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout gitops branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          fetch-depth: 1
+          ref: gitops
+
+      - name: Validate required AWS secrets
+        run: |
+          for secret in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_REGION AWS_ACCOUNT_ID; do
+            if [ -z "${!secret}" ]; then
+              echo "ERROR: Required secret '$secret' is not set or is empty."
+              exit 1
+            fi
+          done
+        env:
+          AWS_ACCESS_KEY_ID:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION:            ${{ secrets.AWS_REGION }}
+          AWS_ACCOUNT_ID:        ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502  # v4.0.2
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ secrets.AWS_REGION }}
+
+      - name: Verify AWS identity (STS)
+        run: |
+          ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+          [ -z "$ACCOUNT" ] && { echo "ERROR: STS returned empty Account."; exit 1; }
+          echo "Authenticated as AWS account: $ACCOUNT"
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@062b18b96a7aff071d4dc91bc00c4c1a7945b076  # v2.0.1
+
+      - name: Ensure ECR repository exists (retail-store-ui)
+        run: |
+          REPO="retail-store-ui"
+          if aws ecr describe-repositories --repository-names "$REPO" --region "$AWS_REGION" 2>/dev/null; then
+            echo "ECR repository $REPO already exists"
+          else
+            aws ecr create-repository \
+              --repository-name "$REPO" \
+              --region "$AWS_REGION" \
+              --image-scanning-configuration scanOnPush=true \
+              --image-tag-mutability MUTABLE || { echo "ERROR: Failed to create $REPO"; exit 1; }
+          fi
+        env:
+          AWS_REGION:     ${{ secrets.AWS_REGION }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - name: Build and push Docker image (ui)
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          ECR_URI="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/retail-store-ui"
+          echo "Building ui → $ECR_URI:$SHORT_SHA"
+          docker build --file src/ui/Dockerfile --tag "$ECR_URI:$SHORT_SHA" --tag "$ECR_URI:latest" src/ui/
+          docker push "$ECR_URI:$SHORT_SHA"
+          docker push "$ECR_URI:latest"
+          echo "Pushed: $ECR_URI:$SHORT_SHA and $ECR_URI:latest"
+        env:
+          AWS_REGION:     ${{ secrets.AWS_REGION }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - name: Update Helm values.yaml (ui)
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          ECR_URI="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/retail-store-ui"
+          VALUES="src/ui/chart/values.yaml"
+          sed -i "s|^  repository:.*|  repository: ${ECR_URI}|" "$VALUES"
+          sed -i "s|^  tag:.*|  tag: \"${SHORT_SHA}\"|"         "$VALUES"
+          echo "Updated $VALUES → image.tag=$SHORT_SHA"
+        env:
+          AWS_REGION:     ${{ secrets.AWS_REGION }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - name: Commit and push values.yaml (ui)
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          git config user.name  "GitHub Actions"
+          git config user.email "actions@github.com"
+          git add src/ui/chart/values.yaml
+          git commit -m "ci: update ui image tag to ${SHORT_SHA} [skip ci]"
+          if ! git push origin gitops; then
+            git pull --rebase origin gitops
+            git push origin gitops || { echo "ERROR: Retry push failed for ui values.yaml"; exit 1; }
+          fi
+
+      - name: Write failure summary
+        if: failure()
+        run: |
+          echo "### Build Failed: ui" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Commit: $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
